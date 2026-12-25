@@ -2,11 +2,11 @@
 
 # APK Toolbox
 
-**English** · [繁體中文](README_zh.md)
+[English](README_en.md) · **繁體中文**
 
-Track, clone, install and merge Android apps — right on the phone, no root.
+在手機上直接追蹤、克隆、安裝與合併 Android 應用程式——無需 Root 權限。
 
-Maintained by **[SAOJSM](https://github.com/SAOJSM)** · Package ID: `io.github.saojsm.apkcloner`
+作者 / 維護者：**[SAOJSM](https://github.com/SAOJSM)** · 套件名稱 (`applicationId`)：`io.github.saojsm.apkcloner`
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-SAOJSM%2FAPK--Toolbox-blue?style=for-the-badge)](https://github.com/SAOJSM/APK-Toolbox)
 [![Releases](https://img.shields.io/github/v/release/SAOJSM/APK-Toolbox?style=for-the-badge&label=Latest%20Release)](https://github.com/SAOJSM/APK-Toolbox/releases/latest)
@@ -15,57 +15,57 @@ Maintained by **[SAOJSM](https://github.com/SAOJSM)** · Package ID: `io.github.
 
 </div>
 
-## About
+## 簡介
 
-**APK Toolbox (SAOJSM Edition)** is an independent Android app (`io.github.saojsm.apkcloner`) for tracking, cloning, installing, and merging APKs directly on-device without root. It can be installed side-by-side with other editions or original apps without conflict.
+**APK Toolbox (SAOJSM 版)** 是一款獨立的 Android 應用程式（`io.github.saojsm.apkcloner`），專為免 Root 在本機追蹤來源、製作 App 分身、安裝多分割 APK 與合併單一 APK 而設計。擁有獨立的套件名稱與圖示設計，可與其他版本或原版 App 並存安裝。
 
-### Key Features
+### 主要功能
 
-- **Sources** — Track apps from GitHub, GitLab, Codeberg, F-Droid, APKPure, Aptoide, Uptodown, RuStore, Telegram channels, and direct APK links, and install updates straight from the source.
-- **Cloning** — Create independent side-by-side copies of apps with custom package names, app labels, colored icon badges, permission stripping, and optional DEX patches.
-- **Enhanced Clone Compatibility**:
-  - **Notification & Mimicry Protection**: Renames push receiver `<category>` / `<meta-data>` entries and protects `Intent.setPackage`, `Intent.setComponent`, `Resources.getIdentifier`, `Icon.createWithResource`, and `Context.getOpPackageName()` (`AppOps` / `AttributionSource` / media playback) under `Mimicry` so notifications, `PendingIntent`s, and video/audio playback stay stable inside the clone.
-  - **AccountManager Isolation**: Automatically detects `<account-authenticator>` and `<sync-adapter>` XMLs (`res/xml/`), resolves `@string/...` resource references, and renames `accountType` / `contentAuthority` across `res/xml/`, `resources.arsc`, and DEX `const-string`s so clones (such as X / Twitter) stay logged in without needing extra DEX patches or conflicting with the original app.
-  - **No Deep-Link Hijacking**: Strips `BROWSABLE` `<intent-filter>`s from clones so clicking notifications in the original app opens the original app directly instead of popping up a chooser.
-  - **Browser Visibility (`<queries>`)**: Declares `ACTION_VIEW` and `CustomTabsService` in `<queries>` so opening external links inside a clone works via the system browser without crashing.
-- **SAI** — Install split APKs (`APKS`, `XAPK`, `APKM`, `ZIP`) and export installed apps as `.apks` archives.
-- **AntiSplit** — Merge split APKs into a single regular APK.
+- **來源追蹤 (Sources)** — 支援追蹤 GitHub、GitLab、Codeberg、F-Droid、APKPure、Aptoide、Uptodown、RuStore、Telegram 頻道與直鏈 APK，並可自動檢查與安裝更新。
+- **應用分身 (Cloning)** — 為任何 App 建立獨立分身，支援自訂包名、名稱、圖示標記點、權限移除與 DEX 補丁，並可保留資料無縫更新分身。
+- **強化分身相容性修復**：
+  - **通知與 `Mimicry` 保護**：自動改寫推播 Receiver 的 `<category>` 與 `<meta-data>`；在開啟 `Mimicry` 時保護 `Intent.setPackage`、`Intent.setComponent`、`Resources.getIdentifier`、`Icon.createWithResource`，並保留真實 `Context.getOpPackageName()`（避免影音播放／`AppOps`／`AttributionSource` UID 檢查閃退），確保通知、`PendingIntent` 與影音播放穩定留在分身內。
+  - **`AccountManager` 帳號隔離**：自動掃描 `res/xml/` 內的 `<account-authenticator>` 與 `<sync-adapter>`（含 `@string/...` 資源引用解析），同步改寫 `res/xml/`、`resources.arsc` 字串資源與 DEX `const-string` 中的 `accountType`／`contentAuthority`，讓 X (Twitter) 等 App 分身無需額外 DEX 補丁即可穩定保持登入狀態且不與原版衝突。
+  - **不搶佔原版通知連結**：移除分身 Manifest 中的 `BROWSABLE` Deep Link `<intent-filter>`，點擊原版 App 通知時直接開啟原版，不再跳出系統選擇器。
+  - **瀏覽器連結相容 (`<queries>`)**：自動加入 `ACTION_VIEW` 與 `CustomTabsService` 的 `<queries>` 宣告，在沒有分身瀏覽器的情況下點擊連結也能正常呼叫系統瀏覽器而不閃退。
+- **SAI 分割安裝與匯出** — 支援安裝 `APKS`、`XAPK`、`APKM`、`ZIP` 等分割封裝檔，並可將已安裝的 App 匯出為 `.apks`。
+- **AntiSplit 合併** — 將多分割 APK 合併為單一標準 APK 檔案。
 
-## Requirements
+## 系統需求
 
-- Android 8.0 (API 26) or newer. Silent updates via the system installer require Android 12+; earlier versions can use [Shizuku](https://shizuku.rikka.app/).
-- No root required.
-- Multi-language UI (English, 繁體/簡體中文, 日本語, 한국어, Русский, Deutsch, Français, Español, Português, and more).
+- Android 8.0 (API 26) 或以上版本（Android 12+ 支援系統安裝器免確認更新；較舊版本可搭配 [Shizuku](https://shizuku.rikka.app/)）。
+- 不需要 Root 權限。
+- 內建多國語言介面（繁體/簡體中文、English、日本語、한국어、Русский 等）。
 
-## Building
+## 編譯與打包
 
 ```bash
 ./gradlew assembleRelease
 ```
 
-Release builds use **R8** (`isMinifyEnabled = true`, `isShrinkResources = true`) to shrink and obfuscate the APK.
+Release 建置已啟用 **R8**（`isMinifyEnabled = true`、`isShrinkResources = true`）進行程式碼混淆與資源壓縮：
 
-- Output path: `app/build/outputs/apk/release/`
-- Signing: Configure `keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) in the project root to sign release builds automatically, or sign the unsigned APK with `apksigner`.
-- Telegram channels (optional): Copy `telegram.properties.example` to `telegram.properties` and fill in your `apiId` and `apiHash` from [my.telegram.org](https://my.telegram.org).
+- 產出路徑：`app/build/outputs/apk/release/`
+- 簽章設定：可在專案根目錄建立 `keystore.properties`（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`）自動簽章，或使用 `apksigner` 手動簽章。
+- Telegram 頻道支援（選用）：將 `telegram.properties.example` 複製為 `telegram.properties` 並填入向 [my.telegram.org](https://my.telegram.org) 申請的 `apiId` 與 `apiHash`。
 
-## Verification
+## 驗證資訊
 
-- Package name: `io.github.saojsm.apkcloner`
-- Author / Maintainer: **SAOJSM** (`https://github.com/SAOJSM/APK-Toolbox`)
+- 套件名稱 (`applicationId`)：`io.github.saojsm.apkcloner`
+- 作者 / 維護者：**SAOJSM**（`https://github.com/SAOJSM/APK-Toolbox`）
 
-## Credits & Acknowledgments
+## 致謝
 
-This project builds upon open-source work with respect for all original authors:
+本專案站在眾多優秀開源專案的基礎上開發：
 
 - [Obtainium](https://github.com/ImranR98/Obtainium) by ImranR98
 - [AntiSplit-M](https://github.com/AbdurazaaqMohammed/AntiSplit-M) by AbdurazaaqMohammed
-- [APKEditor](https://github.com/REAndroid/APKEditor) & [ARSCLib](https://github.com/REAndroid/ARSCLib) by REAndroid
+- [APKEditor](https://github.com/REAndroid/APKEditor) 與 [ARSCLib](https://github.com/REAndroid/ARSCLib) by REAndroid
 - [SAI](https://github.com/Aefyr/SAI) by Aefyr
 - [Shizuku](https://github.com/RikkaApps/Shizuku) by RikkaApps
-- [TDLib](https://github.com/tdlib/td) / [tdlibx](https://github.com/tdlibx/td), [ZXing](https://github.com/zxing/zxing), [apksig](https://android.googlesource.com/platform/tools/apksig/), [dexlib2](https://github.com/JesusFreke/smali)
-- Original APK-Toolbox codebase by [bl3xand](https://github.com/bl3xand/APK-Toolbox)
+- [TDLib](https://github.com/tdlib/td) / [tdlibx](https://github.com/tdlibx/td)、[ZXing](https://github.com/zxing/zxing)、[apksig](https://android.googlesource.com/platform/tools/apksig/)、[dexlib2](https://github.com/JesusFreke/smali)
+- 原始 APK-Toolbox 程式碼基礎：[bl3xand/APK-Toolbox](https://github.com/bl3xand/APK-Toolbox)
 
-## License
+## 授權條款
 
-Licensed under [GPL-3.0](LICENSE).
+採用 [GPL-3.0](LICENSE) 開源授權條款。
