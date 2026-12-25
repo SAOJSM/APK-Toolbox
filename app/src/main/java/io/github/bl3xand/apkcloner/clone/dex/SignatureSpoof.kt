@@ -85,6 +85,10 @@ object SignatureSpoof {
     private const val SIGNATURE_ARRAY = "[$SIGNATURE"
     private const val FLAGS = "Landroid/content/pm/PackageManager\$PackageInfoFlags;"
     private const val CONTEXT = "Landroid/content/Context;"
+    private const val INTENT = "Landroid/content/Intent;"
+    private const val COMPONENT_NAME = "Landroid/content/ComponentName;"
+    private const val RESOURCES = "Landroid/content/res/Resources;"
+    private const val ICON = "Landroid/graphics/drawable/Icon;"
     private const val NAME_NOT_FOUND = "Landroid/content/pm/PackageManager\$NameNotFoundException;"
 
     /** The dex entry the helper class is injected into. */
@@ -96,8 +100,8 @@ object SignatureSpoof {
     /** The dex format's hard ceiling on method references - the helper must fit under it. */
     private const val METHOD_IDS_LIMIT = 65_536
 
-    /** The methods the helper class itself brings (get/component/applicationInfo/packageName, x2 flag types each + clinit). */
-    private const val HELPER_METHODS = 10
+    /** The methods the helper class itself brings. */
+    private const val HELPER_METHODS = 15
 
     /**
      * Patches [data] (the bytes of one dex file) so getPackageInfo results carry [certificateDer]
@@ -175,12 +179,26 @@ object SignatureSpoof {
 
     /** Retargets PackageManager.getPackageInfo and Context.getPackageName calls to the helper. */
     private class SpoofMethodRewriter(rewriters: Rewriters, private val superTypes: Map<String, String>, private val spoofName: Boolean) : MethodRewriter(rewriters) {
+        /**
+         * AndroidX system-bridge packages whose Context.getPackageName() calls talk directly to
+         * system_server (NotificationManagerService, JobScheduler, AccountManager, FileProvider)
+         * and must keep the clone's real package name to pass Binder UID checks.
+         */
+        private val SYSTEM_BRIDGE_PREFIXES = listOf(
+            "Landroidx/core/app/",
+            "Landroidx/core/content/",
+            "Landroidx/core/graphics/",
+            "Landroidx/work/",
+            "Landroidx/startup/",
+        )
+
         override fun rewrite(method: Method): Method {
             val impl = method.implementation ?: return method
             val instructions = impl.instructions.toList()
-            if (instructions.none { isSpoofTarget(it) }) return method
+            val allowNameSpoof = spoofName && SYSTEM_BRIDGE_PREFIXES.none { method.definingClass.startsWith(it) }
+            if (instructions.none { isSpoofTarget(it, allowNameSpoof) }) return method
 
-            val patched = instructions.map { if (isSpoofTarget(it)) retarget(it) else it }
+            val patched = instructions.map { if (isSpoofTarget(it, allowNameSpoof)) retarget(it) else it }
             return ImmutableMethod(
                 method.definingClass, method.name, method.parameters, method.returnType,
                 method.accessFlags, method.annotations, method.hiddenApiRestrictions,
@@ -205,9 +223,51 @@ object SignatureSpoof {
             return false
         }
 
-        /** An invoke of PackageManager.getPackageInfo, of a Context-typed getPackageName()/getOpPackageName(), of a PackageManager component lookup (whose name the package spoof changes), or of getApplicationInfo (whose name the spoof hands libraries the clone cannot see). */
-        private fun isSpoofTarget(instruction: Instruction): Boolean =
-            isPackageInfoCall(instruction) || (spoofName && (isPackageNameCall(instruction) || isComponentLookupCall(instruction) || isApplicationInfoCall(instruction)))
+        /** An invoke of PackageManager.getPackageInfo, of a Context-typed getPackageName()/getOpPackageName(), of a PackageManager component lookup (whose name the package spoof changes), of getApplicationInfo, or of notification/intent/resource APIs that need the clone's real package. */
+        private fun isSpoofTarget(instruction: Instruction, allowNameSpoof: Boolean): Boolean =
+            isPackageInfoCall(instruction) ||
+                (allowNameSpoof && isPackageNameCall(instruction)) ||
+                (spoofName && (
+                    isComponentLookupCall(instruction) ||
+                        isApplicationInfoCall(instruction) ||
+                        isIntentSetPackageCall(instruction) ||
+                        isIntentSetComponentCall(instruction) ||
+                        isGetIdentifierCall(instruction) ||
+                        isIconCreateWithResourceCall(instruction)
+                    ))
+
+        /** Intent.setPackage(String) -> Intent. */
+        private fun isIntentSetPackageCall(instruction: Instruction): Boolean {
+            if (instruction !is Instruction35c && instruction !is Instruction3rc) return false
+            val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
+            return ref.definingClass == INTENT && ref.name == "setPackage" &&
+                ref.parameterTypes == listOf("Ljava/lang/String;") && ref.returnType == INTENT
+        }
+
+        /** Intent.setComponent(ComponentName) -> Intent. */
+        private fun isIntentSetComponentCall(instruction: Instruction): Boolean {
+            if (instruction !is Instruction35c && instruction !is Instruction3rc) return false
+            val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
+            return ref.definingClass == INTENT && ref.name == "setComponent" &&
+                ref.parameterTypes == listOf(COMPONENT_NAME) && ref.returnType == INTENT
+        }
+
+        /** Resources.getIdentifier(String, String, String) -> int. */
+        private fun isGetIdentifierCall(instruction: Instruction): Boolean {
+            if (instruction !is Instruction35c && instruction !is Instruction3rc) return false
+            val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
+            return ref.definingClass == RESOURCES && ref.name == "getIdentifier" &&
+                ref.parameterTypes == listOf("Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;") &&
+                ref.returnType == "I"
+        }
+
+        /** Icon.createWithResource(String, int) -> Icon. */
+        private fun isIconCreateWithResourceCall(instruction: Instruction): Boolean {
+            if (instruction !is Instruction35c && instruction !is Instruction3rc) return false
+            val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
+            return ref.definingClass == ICON && ref.name == "createWithResource" &&
+                ref.parameterTypes == listOf("Ljava/lang/String;", "I") && ref.returnType == ICON
+        }
 
         /** An invoke of PackageManager.getApplicationInfo(String, int|flags) - the metadata bootstrap libraries run at startup. */
         private fun isApplicationInfoCall(instruction: Instruction): Boolean {
@@ -237,11 +297,13 @@ object SignatureSpoof {
             return params.size == 2 && params[0] == "Ljava/lang/String;" && (params[1] == "I" || params[1] == FLAGS)
         }
 
-        /** A receiver-typed getPackageName()/getOpPackageName(): no params, String result, on a Context. */
+        /** A receiver-typed getPackageName(): no params, String result, on a Context.
+         *  getOpPackageName() is intentionally left untouched because Android's AppOps /
+         *  AttributionSource / AudioManager / MediaSession validate it against Binder.getCallingUid(). */
         private fun isPackageNameCall(instruction: Instruction): Boolean {
             if (instruction !is Instruction35c && instruction !is Instruction3rc) return false
             val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
-            if (ref.name != "getPackageName" && ref.name != "getOpPackageName") return false
+            if (ref.name != "getPackageName") return false
             if (ref.parameterTypes.isNotEmpty() || ref.returnType != "Ljava/lang/String;") return false
             return isContextType(ref.definingClass)
         }
@@ -276,6 +338,22 @@ object SignatureSpoof {
                         "Landroid/content/pm/ApplicationInfo;",
                     )
                 }
+                "setPackage" -> ImmutableMethodReference(
+                    HELPER_CLASS, "setPackage",
+                    listOf(INTENT, "Ljava/lang/String;"), INTENT,
+                )
+                "setComponent" -> ImmutableMethodReference(
+                    HELPER_CLASS, "setComponent",
+                    listOf(INTENT, COMPONENT_NAME), INTENT,
+                )
+                "getIdentifier" -> ImmutableMethodReference(
+                    HELPER_CLASS, "getIdentifier",
+                    listOf(RESOURCES, "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;"), "I",
+                )
+                "createWithResource" -> ImmutableMethodReference(
+                    HELPER_CLASS, "createWithResource",
+                    listOf("Ljava/lang/String;", "I"), ICON,
+                )
                 else -> {
                     // getPackageName/getOpPackageName: always the Context descriptor - the receiver
                     // register holds a Context at runtime, whatever static type the call was written against.
@@ -332,7 +410,144 @@ object SignatureSpoof {
             componentLookupMethod(access, FLAGS, "getActivityInfo", "Landroid/content/pm/ActivityInfo;", clonePackage),
             componentLookupMethod(access, "I", "getServiceInfo", "Landroid/content/pm/ServiceInfo;", clonePackage),
             componentLookupMethod(access, FLAGS, "getServiceInfo", "Landroid/content/pm/ServiceInfo;", clonePackage),
+            setPackageMethod(access, originalPackage, clonePackage),
+            setComponentMethod(access, originalPackage, clonePackage),
+            getIdentifierMethod(access, originalPackage, clonePackage),
+            createWithResourceMethod(access, originalPackage, clonePackage),
         ),
+        )
+    }
+
+    /**
+     * setPackage(Intent, String) -> Intent: if the app passed the spoofed original package name
+     * (from Context.getPackageName()), rewrite it to the clone's real package so internal
+     * broadcasts, services, and notification PendingIntents stay in the clone.
+     */
+    private fun setPackageMethod(access: Int, originalPackage: String, clonePackage: String): ImmutableMethod {
+        val eqRef = ImmutableMethodReference("Ljava/lang/String;", "equals", listOf("Ljava/lang/Object;"), "Z")
+        val setRef = ImmutableMethodReference(INTENT, "setPackage", listOf("Ljava/lang/String;"), INTENT)
+        val code = listOf<ImmutableInstruction>(
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 3, 12),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(originalPackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 3, 0, 0, 0, 0, eqRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 0, 4),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 3, ImmutableStringReference(clonePackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0, setRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0),
+        )
+        return ImmutableMethod(
+            HELPER_CLASS, "setPackage",
+            listOf(
+                ImmutableMethodParameter(INTENT, emptySet(), null),
+                ImmutableMethodParameter("Ljava/lang/String;", emptySet(), null),
+            ),
+            INTENT, access, emptySet(), emptySet(),
+            ImmutableMethodImplementation(4, code, emptyList(), emptyList()),
+        )
+    }
+
+    /**
+     * setComponent(Intent, ComponentName) -> Intent: if the ComponentName targets the spoofed
+     * original package, rewrite it to the clone's real package so notification PendingIntents and
+     * internal components launch the clone rather than the original app.
+     */
+    private fun setComponentMethod(access: Int, originalPackage: String, clonePackage: String): ImmutableMethod {
+        val eqRef = ImmutableMethodReference("Ljava/lang/String;", "equals", listOf("Ljava/lang/Object;"), "Z")
+        val getPkgRef = ImmutableMethodReference(COMPONENT_NAME, "getPackageName", emptyList(), "Ljava/lang/String;")
+        val getClsRef = ImmutableMethodReference(COMPONENT_NAME, "getClassName", emptyList(), "Ljava/lang/String;")
+        val initRef = ImmutableMethodReference(COMPONENT_NAME, "<init>", listOf("Ljava/lang/String;", "Ljava/lang/String;"), "V")
+        val setRef = ImmutableMethodReference(INTENT, "setComponent", listOf(COMPONENT_NAME), INTENT)
+        val code = listOf<ImmutableInstruction>(
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 5, 26),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getPkgRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference(originalPackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, eqRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 0, 14),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 5, 0, 0, 0, 0, getClsRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 1, ImmutableStringReference(clonePackage)),
+            ImmutableInstruction21c(Opcode.NEW_INSTANCE, 2, ImmutableTypeReference(COMPONENT_NAME)),
+            ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 3, 2, 1, 0, 0, 0, initRef),
+            ImmutableInstruction12x(Opcode.MOVE_OBJECT, 5, 2),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 5, 0, 0, 0, setRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0),
+        )
+        return ImmutableMethod(
+            HELPER_CLASS, "setComponent",
+            listOf(
+                ImmutableMethodParameter(INTENT, emptySet(), null),
+                ImmutableMethodParameter(COMPONENT_NAME, emptySet(), null),
+            ),
+            INTENT, access, emptySet(), emptySet(),
+            ImmutableMethodImplementation(6, code, emptyList(), emptyList()),
+        )
+    }
+
+    /**
+     * getIdentifier(Resources, name, defType, defPackage) -> int: resources.arsc is renamed to
+     * clonePackage, so lookups passing the spoofed original package would return 0.
+     */
+    private fun getIdentifierMethod(access: Int, originalPackage: String, clonePackage: String): ImmutableMethod {
+        val eqRef = ImmutableMethodReference("Ljava/lang/String;", "equals", listOf("Ljava/lang/Object;"), "Z")
+        val getIdRef = ImmutableMethodReference(
+            RESOURCES, "getIdentifier",
+            listOf("Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;"), "I",
+        )
+        val code = listOf<ImmutableInstruction>(
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 5, 12),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(originalPackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 5, 0, 0, 0, 0, eqRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 0, 4),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 5, ImmutableStringReference(clonePackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 4, 2, 3, 4, 5, 0, getIdRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+            ImmutableInstruction11x(Opcode.RETURN, 0),
+        )
+        return ImmutableMethod(
+            HELPER_CLASS, "getIdentifier",
+            listOf(
+                ImmutableMethodParameter(RESOURCES, emptySet(), null),
+                ImmutableMethodParameter("Ljava/lang/String;", emptySet(), null),
+                ImmutableMethodParameter("Ljava/lang/String;", emptySet(), null),
+                ImmutableMethodParameter("Ljava/lang/String;", emptySet(), null),
+            ),
+            "I", access, emptySet(), emptySet(),
+            ImmutableMethodImplementation(6, code, emptyList(), emptyList()),
+        )
+    }
+
+    /**
+     * createWithResource(resPackage, resId) -> Icon: notification icons built from
+     * Context.getPackageName() must reference the clone's real package so SystemUI can load them.
+     */
+    private fun createWithResourceMethod(access: Int, originalPackage: String, clonePackage: String): ImmutableMethod {
+        val eqRef = ImmutableMethodReference("Ljava/lang/String;", "equals", listOf("Ljava/lang/Object;"), "Z")
+        val createRef = ImmutableMethodReference(ICON, "createWithResource", listOf("Ljava/lang/String;", "I"), ICON)
+        val code = listOf<ImmutableInstruction>(
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 2, 12),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(originalPackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 0, 0, 0, 0, eqRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+            org.jf.dexlib2.immutable.instruction.ImmutableInstruction21t(Opcode.IF_EQZ, 0, 4),
+            ImmutableInstruction21c(Opcode.CONST_STRING, 2, ImmutableStringReference(clonePackage)),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 2, 3, 0, 0, 0, createRef),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+            ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0),
+        )
+        return ImmutableMethod(
+            HELPER_CLASS, "createWithResource",
+            listOf(
+                ImmutableMethodParameter("Ljava/lang/String;", emptySet(), null),
+                ImmutableMethodParameter("I", emptySet(), null),
+            ),
+            ICON, access, emptySet(), emptySet(),
+            ImmutableMethodImplementation(4, code, emptyList(), emptyList()),
         )
     }
 

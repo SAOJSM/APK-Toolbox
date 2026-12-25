@@ -504,4 +504,41 @@ class DexPatchTest {
         org.junit.Assert.assertEquals(listOf("com.example.app.clone"), stringConstants(after))
     }
 
+    @org.junit.Test
+    fun mimicryProtectsNotificationIntentAndResourceApis() {
+        val before = dex(
+            Triple("a", "(I)V", listOf(
+                invokeStatic("Landroid/content/Intent;", "setPackage", listOf("Ljava/lang/String;"), "Landroid/content/Intent;"),
+                invokeStatic("Landroid/content/Intent;", "setComponent", listOf("Landroid/content/ComponentName;"), "Landroid/content/Intent;"),
+                invokeStatic("Landroid/content/res/Resources;", "getIdentifier", listOf("Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;"), "I"),
+                invokeStatic("Landroid/graphics/drawable/Icon;", "createWithResource", listOf("Ljava/lang/String;", "I"), "Landroid/graphics/drawable/Icon;"),
+            )),
+        )
+        val after = SignatureSpoof.patchDex(
+            before, "classes.dex", byteArrayOf(1, 2, 3),
+            "com.example.app", "com.example.app.clone", spoofName = true,
+        )
+        val appCalls = load(after).classes.first { it.type == "Ltest/Synth;" }
+            .methods.flatMap { it.implementation!!.instructions.toList() }
+            .filterIsInstance<ReferenceInstruction>()
+            .map { it.reference as MethodReference }
+            .map { it.definingClass to it.name }
+        val helper = "Lio/github/bl3xand/apkcloner/spoof/SignatureSource;"
+        org.junit.Assert.assertTrue(appCalls.contains(helper to "setPackage"))
+        org.junit.Assert.assertTrue(appCalls.contains(helper to "setComponent"))
+        org.junit.Assert.assertTrue(appCalls.contains(helper to "getIdentifier"))
+        org.junit.Assert.assertTrue(appCalls.contains(helper to "createWithResource"))
+    }
+
+    @org.junit.Test
+    fun chainRewritesDiscoveredAccountTypesInDex() {
+        val before = dex(Triple("a", "(I)V", listOf(constString("com.twitter.android.auth.login"))))
+        val chain = DexPatchChain(
+            emptySet(), null, { "com.twitter.android" }, "com.twitter.android.clone",
+            accountTypes = mapOf("com.twitter.android.auth.login" to "com.twitter.android.clone.auth.login"),
+        )
+        val after = chain.apply("classes.dex", before)
+        org.junit.Assert.assertEquals(listOf("com.twitter.android.clone.auth.login"), stringConstants(after))
+    }
+
 }

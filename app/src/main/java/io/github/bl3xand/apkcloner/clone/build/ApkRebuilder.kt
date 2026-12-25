@@ -64,18 +64,17 @@ object ApkRebuilder {
                         out.putNextEntry(copy)
                         out.write(manifest)
                     } else if (entry.name == ResourceTableRenamer.ENTRY) {
-                        // Same size and place as before; only the package name inside changes. When the
-                        // clone keeps the original package name, the table keeps it too, so
-                        // getIdentifier(name, type, getPackageName()) still resolves against the original
-                        // package.
-                        fun renamed(to: OutputStream) = zip.getInputStream(entry).use {
+                        // Same size and place as before unless resources.arsc was pre-patched in
+                        // replacements; only the package name inside changes via ResourceTableRenamer.
+                        fun renamed(to: OutputStream) = (replacements[ResourceTableRenamer.ENTRY]?.inputStream() ?: zip.getInputStream(entry)).use {
                             val toPackage = if (patcher.keepResourceTable) patcher.oldPackage else patcher.newPackage
                             ResourceTableRenamer.copy(it, to, patcher.oldPackage, toPackage)
                         }
                         if (entry.method == ZipEntry.STORED) {
                             val checksum = CRC32()
-                            renamed(CheckedOutputStream(Discard, checksum))
-                            copy.storedAt(counter.count, entry.size, checksum.value)
+                            val sized = CountingOutputStream(CheckedOutputStream(Discard, checksum))
+                            renamed(sized)
+                            copy.storedAt(counter.count, sized.count, checksum.value)
                         }
                         out.putNextEntry(copy)
                         renamed(out)

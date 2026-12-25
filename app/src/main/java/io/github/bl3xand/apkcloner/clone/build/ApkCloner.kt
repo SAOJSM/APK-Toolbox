@@ -73,12 +73,26 @@ class ApkCloner(private val context: Context) {
                     // APK carries the manifest; the original's name is the one the patcher
                     // itself reads out of that manifest.
                     addOriginalToQueries = request.mimicry && index == 0,
+                    addBrowserToQueries = index == 0,
+                    stripDeepLinks = index == 0,
                 )
                 // originalPackage (A) is what the dex still names; clonePackage (B) is what it must look
                 // up. oldPackage is only known once the manifest is patched inside rebuild(), so the
                 // chain reads it lazily, like the metadata entry below.
                 val originalPackage = { patcher.oldPackage }
                 val clonePackage = request.newPackage
+                val (accountXmlReplacements, accountTypeMap) = if (index == 0) {
+                    val sourcePkg = ZipFile(apk).use { zip ->
+                        zip.getEntry("AndroidManifest.xml")?.let { entry ->
+                            ManifestPatcher.readPackage(zip.getInputStream(entry).use { it.readBytes() })
+                        }
+                    }
+                    if (sourcePkg != null) AccountTypePatcher.scanAndPatch(apk, sourcePkg, clonePackage)
+                    else emptyMap<String, ByteArray>() to emptyMap()
+                } else {
+                    emptyMap<String, ByteArray>() to emptyMap()
+                }
+                val replacements = iconFiles + accountXmlReplacements
                 // The original's signing certificate, for the signature-spoof patch - and for mimicry, which
                 // includes the substitution and cannot work without it. Read once from the source
                 // APK's v2/v3 (or v1/JAR) signature block.
@@ -124,11 +138,11 @@ class ApkCloner(private val context: Context) {
                     )
                 }
                 val dexPatcher: ((String, ByteArray, () -> Unit) -> ByteArray)? = when {
-                    request.bypassSignatureCheck || request.renameAlias || request.keepAlive || originalCertificate != null || request.mimicry ->
-                        DexPatchChain(request.patches, originalCertificate, originalPackage, clonePackage, helperDex)::apply
+                    request.bypassSignatureCheck || request.renameAlias || request.keepAlive || originalCertificate != null || request.mimicry || accountTypeMap.isNotEmpty() ->
+                        DexPatchChain(request.patches, originalCertificate, originalPackage, clonePackage, helperDex, accountTypeMap)::apply
                     else -> null
                 }
-                ApkRebuilder.rebuild(apk, unsigned, patcher, iconFiles, metadata.takeIf { index == 0 }, dexPatcher = dexPatcher, onStep = ::step)
+                ApkRebuilder.rebuild(apk, unsigned, patcher, replacements, metadata.takeIf { index == 0 }, dexPatcher = dexPatcher, onStep = ::step)
                 if (dexPatcher != null) AppLog.debug("$name: dex patches on: ${request.patches.sorted().joinToString()}")
                 AppLog.debug("$name: ${patcher.oldPackage} renamed to ${request.newPackage}, ${unsigned.length()} bytes; signing")
                 if (index == 0 && request.badgeIconOf != null) step()
@@ -161,6 +175,8 @@ class ApkCloner(private val context: Context) {
             val patcher = ManifestPatcher(
                 request.newPackage, request.newLabel, request.removedPermissions,
                 addOriginalToQueries = request.mimicry,
+                addBrowserToQueries = true,
+                stripDeepLinks = true,
             )
             // The dex is the clone's own, reused as it is - whatever it carries is what the last
             // real build could apply, and that is what the new metadata says too.
@@ -285,6 +301,8 @@ internal class DexPatchChain(
     private val clonePackage: String,
     /** The dex entry the spoof helper is injected into; null when no dex has room for it. */
     private val helperDex: String? = null,
+    /** AccountManager accountType renames discovered from res/xml/ authenticators. */
+    private val accountTypes: Map<String, String> = emptyMap(),
 ) {
     fun apply(name: String, data: ByteArray, onPass: () -> Unit = {}): ByteArray {
         var patched = data
@@ -298,6 +316,7 @@ internal class DexPatchChain(
         // retargets getPackageInfo/getPackageName invokes, and the alias rewriter only touches
         // const-strings - the retargeted calls and the helper it reads them for compose.
         if (PatchIds.RENAME_ALIAS in patches) { patched = CoreRenameAlias.patchDex(patched, original, clonePackage); onPass() }
+        if (accountTypes.isNotEmpty()) { patched = CoreRenameAlias.patchDex(patched, accountTypes) }
         if (certificate != null) {
             patched = SignatureSpoof.patchDex(
                 patched, name, certificate, original, clonePackage, PatchIds.MIMICRY in patches,

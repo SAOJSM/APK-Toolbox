@@ -45,40 +45,54 @@ object CoreRenameAlias {
     private const val TAG = "CoreRenameAlias"
 
     /** Patches [data] (the bytes of one dex file). Returns the original bytes on any failure. */
-    fun patchDex(data: ByteArray, originalPackage: String, clonePackage: String): ByteArray = try {
-        val input = File.createTempFile("dex_in", ".dex")
-        val output = File.createTempFile("dex_out", ".dex")
-        try {
-            input.writeBytes(data)
-            val dexFile = DexFileFactory.loadDexFile(input, Opcodes.getDefault())
-            val rewritten = DexFileRewriter(CoreRenameAliasRewriters(originalPackage, clonePackage)).rewrite(dexFile)
-            DexPool.writeTo(output.absolutePath, rewritten)
-            output.readBytes().also {
-                if (it.contentEquals(data)) AppLog.debug("$TAG: no original package string, unchanged")
-                else AppLog.debug("$TAG: patched ${output.name} -> ${it.size} bytes")
+    fun patchDex(data: ByteArray, originalPackage: String, clonePackage: String): ByteArray =
+        patchDex(data, mapOf(originalPackage to clonePackage))
+
+    /**
+     * Patches [data] (the bytes of one dex file), rewriting every `const-string` (21c) whose
+     * string is a key in [replacements] to its mapped value. Returns the original bytes on any
+     * failure or when [replacements] is empty.
+     */
+    fun patchDex(data: ByteArray, replacements: Map<String, String>): ByteArray {
+        if (replacements.isEmpty()) return data
+        return try {
+            val input = File.createTempFile("dex_in", ".dex")
+            val output = File.createTempFile("dex_out", ".dex")
+            try {
+                input.writeBytes(data)
+                val dexFile = DexFileFactory.loadDexFile(input, Opcodes.getDefault())
+                val rewritten = DexFileRewriter(CoreRenameAliasRewriters(replacements)).rewrite(dexFile)
+                DexPool.writeTo(output.absolutePath, rewritten)
+                output.readBytes().also {
+                    if (it.contentEquals(data)) AppLog.debug("$TAG: no matching strings, unchanged")
+                    else AppLog.debug("$TAG: patched ${output.name} -> ${it.size} bytes")
+                }
+            } finally {
+                input.delete()
+                output.delete()
             }
-        } finally {
-            input.delete()
-            output.delete()
+        } catch (e: Throwable) {
+            AppLog.warn("$TAG: patch failed, dex left as-is: ${e.message ?: e}")
+            data
         }
-    } catch (e: Throwable) {
-        AppLog.warn("$TAG: patch failed, dex left as-is: ${e.message ?: e}")
-        data
     }
 
     /** A [Rewriters] that rewrites only methods; everything else uses the default rewriter module. */
-    private class CoreRenameAliasRewriters(private val originalPackage: String, private val clonePackage: String) : DexRewriter(RewriterModule()) {
-        override fun getMethodRewriter(): MethodRewriter = AliasMethodRewriter(this, originalPackage, clonePackage)
+    private class CoreRenameAliasRewriters(private val replacements: Map<String, String>) : DexRewriter(RewriterModule()) {
+        override fun getMethodRewriter(): MethodRewriter = AliasMethodRewriter(this, replacements)
     }
 
-    /** Rewrites the original-package const-string instructions to the clone package name. */
-    private class AliasMethodRewriter(rewriters: Rewriters, private val originalPackage: String, private val clonePackage: String) : MethodRewriter(rewriters) {
+    /** Rewrites matching const-string instructions to their mapped replacements. */
+    private class AliasMethodRewriter(rewriters: Rewriters, private val replacements: Map<String, String>) : MethodRewriter(rewriters) {
         override fun rewrite(method: Method): Method {
             val impl = method.implementation ?: return method
             val instructions = impl.instructions.toList()
-            if (instructions.none { isOriginalPackageString(it) }) return method
+            if (instructions.none { matchingReplacement(it) != null }) return method
 
-            val patched = instructions.map { if (isOriginalPackageString(it)) alias(it) else it }
+            val patched = instructions.map { ins ->
+                val target = matchingReplacement(ins)
+                if (target != null) alias(ins, target) else ins
+            }
             val newImpl = ImmutableMethodImplementation(
                 impl.registerCount,
                 patched,
@@ -97,17 +111,16 @@ object CoreRenameAlias {
             )
         }
 
-        /** A `const-string` (21c) whose string is exactly the original package name. */
-        private fun isOriginalPackageString(instruction: Instruction): Boolean {
-            if (instruction.opcode != Opcode.CONST_STRING) return false
-            val ref = (instruction as? ReferenceInstruction)?.reference as? StringReference ?: return false
-            return ref.string == originalPackage
+        private fun matchingReplacement(instruction: Instruction): String? {
+            if (instruction.opcode != Opcode.CONST_STRING) return null
+            val ref = (instruction as? ReferenceInstruction)?.reference as? StringReference ?: return null
+            return replacements[ref.string]
         }
 
         /** Rebuilds the 21c const-string with a new string reference, keeping the same register. */
-        private fun alias(instruction: Instruction): Instruction {
+        private fun alias(instruction: Instruction, value: String): Instruction {
             val reg = (instruction as? OneRegisterInstruction)?.registerA ?: 0
-            return ImmutableInstruction21c(Opcode.CONST_STRING, reg, ImmutableStringReference(clonePackage))
+            return ImmutableInstruction21c(Opcode.CONST_STRING, reg, ImmutableStringReference(value))
         }
     }
 }

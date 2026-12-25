@@ -39,6 +39,16 @@ class ManifestPatcher(
      * from the clone, crashing libraries that bootstrap from its metadata.
      */
     private val addOriginalToQueries: Boolean = false,
+    /**
+     * Add browser & CustomTabs <intent> entries to <queries> so Android 11+ package visibility
+     * does not hide external browsers when clicking links inside the clone.
+     */
+    private val addBrowserToQueries: Boolean = false,
+    /**
+     * Drop BROWSABLE <intent-filter> blocks so the clone does not intercept web/deep links from
+     * the original app's notifications and trigger the system app chooser.
+     */
+    private val stripDeepLinks: Boolean = false,
 ) {
     /** When [keepPackage], resources.arsc keeps the original package name as well. */
     val keepResourceTable: Boolean get() = keepPackage
@@ -63,28 +73,61 @@ class ManifestPatcher(
         // Byte ranges of the chunks that are left out of the result.
         val dropped = ArrayList<IntRange>()
         var dropNextEnd = false
+        var intentFilterStart = -1
+        var intentFilterDepth = 0
+        var intentFilterHasBrowsable = false
         var pos = POOL_START + poolSize
         while (pos + 8 <= end) {
             val size = buf.getInt(pos + 4)
             require(size >= 8 && pos + size <= end) { "Corrupt manifest chunk" }
             val start = pos
             when (ushort(pos)) {
-                RES_XML_START_ELEMENT -> if (removedPermissions.isNotEmpty() && tagOf(pos) in PERMISSION_USES) {
-                    var name: String? = null
-                    forEachAttr(pos) { attr -> if (attrName(attr) == "name") name = stringValue(attr) }
-                    if (name in removedPermissions) {
-                        // The element and the end tag right after it: a permission has no children.
+                RES_XML_START_ELEMENT -> {
+                    val tag = tagOf(pos)
+                    if (stripDeepLinks) {
+                        if (intentFilterDepth > 0) {
+                            intentFilterDepth++
+                            if (tag == "category") {
+                                forEachAttr(pos) { attr ->
+                                    if (attrName(attr) == "name" && stringValue(attr) == CATEGORY_BROWSABLE) {
+                                        intentFilterHasBrowsable = true
+                                    }
+                                }
+                            }
+                        } else if (tag == "intent-filter") {
+                            intentFilterStart = start
+                            intentFilterDepth = 1
+                            intentFilterHasBrowsable = false
+                        }
+                    }
+                    if (removedPermissions.isNotEmpty() && tag in PERMISSION_USES) {
+                        var name: String? = null
+                        forEachAttr(pos) { attr -> if (attrName(attr) == "name") name = stringValue(attr) }
+                        if (name in removedPermissions) {
+                            // The element and the end tag right after it: a permission has no children.
+                            dropped += start until start + size
+                            dropNextEnd = true
+                            pos += size
+                            continue
+                        }
+                    }
+                }
+                RES_XML_END_ELEMENT -> {
+                    if (dropNextEnd) {
                         dropped += start until start + size
-                        dropNextEnd = true
+                        dropNextEnd = false
                         pos += size
                         continue
                     }
-                }
-                RES_XML_END_ELEMENT -> if (dropNextEnd) {
-                    dropped += start until start + size
-                    dropNextEnd = false
-                    pos += size
-                    continue
+                    if (intentFilterDepth > 0) {
+                        intentFilterDepth--
+                        if (intentFilterDepth == 0) {
+                            if (intentFilterHasBrowsable && intentFilterStart >= 0) {
+                                dropped += intentFilterStart until start + size
+                            }
+                            intentFilterStart = -1
+                        }
+                    }
                 }
             }
             when (ushort(pos)) {
@@ -137,6 +180,11 @@ class ManifestPatcher(
                     tag == "manifest" && name == "sharedUserId" -> if (!keepPackage) setString(attr, rename(value))
                     tag == "category" && name == "name" && value in LAUNCHER_CATEGORIES ->
                         if (componentLabel >= 0) launcherLabels += componentLabel
+                    // Push receivers (GCM/FCM/C2DM) often declare <category android:name="<oldPackage>"/>.
+                    tag == "category" && name == "name" && value == oldPackage ->
+                        if (!keepPackage) setString(attr, newPackage)
+                    tag == "meta-data" && name == "value" && value == oldPackage ->
+                        if (!keepPackage) setString(attr, newPackage)
                     tag == "provider" && name == "authorities" ->
                         if (!keepPackage) setString(attr, value.split(';').joinToString(";") { rename(it.trim()) })
                     // Class names are resolved against the manifest package. Relative names are
@@ -168,7 +216,7 @@ class ManifestPatcher(
         // metadata. The entry makes the original visible. Built BEFORE the pool is serialized
         // (the chunks append their strings to the pool), and spliced in right AFTER the
         // <manifest> start element - inside the document, where a child of <manifest> belongs.
-        val queriesChunks = if (addOriginalToQueries) {
+        val queriesChunks = if (addOriginalToQueries || addBrowserToQueries) {
             // Templates for the cloned chunks: an element carrying one android:name attribute
             // (a <uses-permission> shape) and any end element, both from this document.
             val startTemplate = elements.firstOrNull { el -> tagOf(el) == "uses-permission" }
@@ -178,7 +226,12 @@ class ManifestPatcher(
             // has no children, its end tag follows immediately).
             val endTemplate = startTemplate + buf.getInt(startTemplate + 4)
             check(ushort(endTemplate) == RES_XML_END_ELEMENT) { "No end element after the template start" }
-            buildQueriesChunks(oldPackage, startTemplate, endTemplate)
+            buildQueriesChunks(
+                packageName = oldPackage.takeIf { addOriginalToQueries },
+                includeBrowser = addBrowserToQueries,
+                startTemplate = startTemplate,
+                endTemplate = endTemplate,
+            )
         } else null
         val manifestStartEnd = elements.firstOrNull()?.let { it + buf.getInt(it + 4) }
         val pool = writePool()
@@ -217,28 +270,31 @@ class ManifestPatcher(
      * this document's writer emitted - only string indices are repointed, through the same
      * appended-pool mechanism setString uses.
      */
-    private fun buildQueriesChunks(packageName: String, startTemplate: Int, endTemplate: Int): ByteArray {
-        val startSize = buf.getInt(startTemplate + 4)
+    private fun buildQueriesChunks(
+        packageName: String?,
+        includeBrowser: Boolean,
+        startTemplate: Int,
+        endTemplate: Int,
+    ): ByteArray {
         val headerAndIndexFields = 36 // up to and including idIndex/classIndex/styleIndex
+        val attrSize = ushort(startTemplate + 26).coerceAtLeast(20)
+        val oneAttrStartSize = headerAndIndexFields + attrSize
 
         fun indexOf(value: String): Int = appended.getOrPut(value) { strings.add(value); strings.size - 1 }
         val idxQueries = indexOf("queries")
-        val idxPackage = indexOf("package")
-        val idxValue = indexOf(packageName)
 
-        fun clonedStart(nameIdx: Int, withAttribute: Boolean): ByteArray {
-            val size = if (withAttribute) startSize else headerAndIndexFields
+        fun clonedStart(nameIdx: Int, valueIdx: Int?): ByteArray {
+            val size = if (valueIdx != null) oneAttrStartSize else headerAndIndexFields
             val chunk = buf.array().copyOfRange(startTemplate, startTemplate + size)
             val wrap = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN)
             wrap.putInt(4, size) // the chunk's own size, header-only when attrless
-            wrap.putShort(28, if (withAttribute) 1 else 0) // attribute count
+            wrap.putShort(28, if (valueIdx != null) 1 else 0) // attribute count
             wrap.putInt(20, nameIdx) // the element's name
-            if (withAttribute) {
+            if (valueIdx != null) {
                 // The single attribute: name stays (it IS android:name in the template), the
-                // value string is repointed at the package name.
-                wrap.putInt(36 + 16, idxValue) // typed value data
-                // The raw-value string, when the attribute carries one (it does for strings).
-                wrap.putInt(36 + 8, idxValue)
+                // value string is repointed at the target string.
+                wrap.putInt(36 + 16, valueIdx) // typed value data
+                wrap.putInt(36 + 8, valueIdx) // raw-value string
             }
             return chunk
         }
@@ -250,13 +306,27 @@ class ManifestPatcher(
             return chunk
         }
 
-        val out = ByteBuffer.allocate(headerAndIndexFields + startSize + 2 * buf.getInt(endTemplate + 4))
-            .order(ByteOrder.LITTLE_ENDIAN)
-        out.put(clonedStart(idxQueries, withAttribute = false))
-        out.put(clonedStart(idxPackage, withAttribute = true))
-        out.put(clonedEnd(idxPackage))
-        out.put(clonedEnd(idxQueries))
-        return out.array()
+        val out = ByteArrayOutputStream()
+        out.write(clonedStart(idxQueries, null))
+        if (packageName != null) {
+            val idxPackage = indexOf("package")
+            val idxValue = indexOf(packageName)
+            out.write(clonedStart(idxPackage, idxValue))
+            out.write(clonedEnd(idxPackage))
+        }
+        if (includeBrowser) {
+            val idxIntent = indexOf("intent")
+            val idxAction = indexOf("action")
+            for (action in listOf(ACTION_VIEW, ACTION_CUSTOM_TABS)) {
+                val idxActionVal = indexOf(action)
+                out.write(clonedStart(idxIntent, null))
+                out.write(clonedStart(idxAction, idxActionVal))
+                out.write(clonedEnd(idxAction))
+                out.write(clonedEnd(idxIntent))
+            }
+        }
+        out.write(clonedEnd(idxQueries))
+        return out.toByteArray()
     }
 
     private fun rename(value: String): String =
@@ -349,18 +419,18 @@ class ManifestPatcher(
         return out.array()
     }
 
-    private companion object {
-        const val RES_STRING_POOL = 0x0001
-        const val RES_XML = 0x0003
-        const val RES_XML_START_ELEMENT = 0x0102
-        const val RES_XML_END_ELEMENT = 0x0103
-        const val RES_XML_RESOURCE_MAP = 0x0180
-        const val POOL_START = 8
-        const val POOL_HEADER_SIZE = 28
-        const val FLAG_UTF8 = 1 shl 8
-        const val TYPE_STRING = 0x03
+    companion object {
+        private const val RES_STRING_POOL = 0x0001
+        private const val RES_XML = 0x0003
+        private const val RES_XML_START_ELEMENT = 0x0102
+        private const val RES_XML_END_ELEMENT = 0x0103
+        private const val RES_XML_RESOURCE_MAP = 0x0180
+        private const val POOL_START = 8
+        private const val POOL_HEADER_SIZE = 28
+        private const val FLAG_UTF8 = 1 shl 8
+        private const val TYPE_STRING = 0x03
 
-        val KNOWN_ATTRS = mapOf(
+        private val KNOWN_ATTRS = mapOf(
             0x01010001 to "label",
             0x01010003 to "name",
             0x01010006 to "permission",
@@ -370,17 +440,25 @@ class ManifestPatcher(
             0x01010018 to "authorities",
             0x01010202 to "targetActivity",
         )
-        val COMPONENTS = setOf("activity", "activity-alias", "service", "receiver", "provider")
-        val CLASS_ATTRS = setOf(
+        private val COMPONENTS = setOf("activity", "activity-alias", "service", "receiver", "provider")
+        private val CLASS_ATTRS = setOf(
             "targetActivity", "parentActivityName", "backupAgent", "manageSpaceActivity",
             "appComponentFactory", "zygotePreloadName",
         )
-        val PERMISSION_DECLARATIONS = setOf("permission", "permission-group", "permission-tree")
-        val PERMISSION_USES = setOf("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m")
-        val PERMISSION_ATTRS = setOf("permission", "readPermission", "writePermission", "permissionGroup")
-        val LAUNCHER_CATEGORIES = setOf(
+        private val PERMISSION_DECLARATIONS = setOf("permission", "permission-group", "permission-tree")
+        private val PERMISSION_USES = setOf("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m")
+        private val PERMISSION_ATTRS = setOf("permission", "readPermission", "writePermission", "permissionGroup")
+        private val LAUNCHER_CATEGORIES = setOf(
             "android.intent.category.LAUNCHER",
             "android.intent.category.LEANBACK_LAUNCHER",
         )
+        const val CATEGORY_BROWSABLE = "android.intent.category.BROWSABLE"
+        const val ACTION_VIEW = "android.intent.action.VIEW"
+        const val ACTION_CUSTOM_TABS = "android.support.customtabs.action.CustomTabsService"
+
+        /** Reads the `package` attribute from a binary AndroidManifest.xml without modifying it. */
+        fun readPackage(source: ByteArray): String? = runCatching {
+            ManifestPatcher("com.example.placeholder", null).apply { patch(source) }.oldPackage.takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 }
