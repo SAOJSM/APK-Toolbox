@@ -532,13 +532,25 @@ class DexPatchTest {
 
     @org.junit.Test
     fun chainRewritesDiscoveredAccountTypesInDex() {
-        val before = dex(Triple("a", "(I)V", listOf(constString("com.twitter.android.auth.login"))))
+        val before = dex(
+            Triple("accountMethod", "(I)V", listOf(
+                constString("com.twitter.android.auth.login"),
+                invokeStatic("Landroid/accounts/AccountManager;", "get", listOf("Landroid/content/Context;"), "Landroid/accounts/AccountManager;"),
+            )),
+            Triple("networkMethod", "(I)V", listOf(
+                constString("com.twitter.android.auth.login"),
+                invokeStatic("Ljava/net/URL;", "toString", listOf(), "Ljava/lang/String;"),
+            )),
+        )
         val chain = DexPatchChain(
             emptySet(), null, { "com.twitter.android" }, "com.twitter.android.clone",
             accountTypes = mapOf("com.twitter.android.auth.login" to "com.twitter.android.clone.auth.login"),
         )
         val after = chain.apply("classes.dex", before)
-        org.junit.Assert.assertEquals(listOf("com.twitter.android.clone.auth.login"), stringConstants(after))
+        org.junit.Assert.assertEquals(
+            listOf("com.twitter.android.clone.auth.login", "com.twitter.android.auth.login"),
+            stringConstants(after),
+        )
     }
 
 }

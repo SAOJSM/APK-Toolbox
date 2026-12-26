@@ -316,7 +316,7 @@ internal class DexPatchChain(
         // retargets getPackageInfo/getPackageName invokes, and the alias rewriter only touches
         // const-strings - the retargeted calls and the helper it reads them for compose.
         if (PatchIds.RENAME_ALIAS in patches) { patched = CoreRenameAlias.patchDex(patched, original, clonePackage); onPass() }
-        if (accountTypes.isNotEmpty()) { patched = CoreRenameAlias.patchDex(patched, accountTypes) }
+        if (accountTypes.isNotEmpty()) { patched = CoreRenameAlias.patchDex(patched, accountTypes, onlyAccountMethods = true) }
         if (certificate != null) {
             patched = SignatureSpoof.patchDex(
                 patched, name, certificate, original, clonePackage, PatchIds.MIMICRY in patches,

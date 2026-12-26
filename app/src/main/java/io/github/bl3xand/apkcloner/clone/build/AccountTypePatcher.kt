@@ -167,7 +167,7 @@ object AccountTypePatcher {
                                         val renamed = rename(value)
                                         if (renamed != value) {
                                             setString(attr, renamed)
-                                            if (refId != null) resIdRenames?.put(refId, renamed)
+                                            if (refId != null && !value.startsWith("www.")) resIdRenames?.put(refId, renamed)
                                             accountTypeMap[value] = renamed
                                             changed = true
                                         }

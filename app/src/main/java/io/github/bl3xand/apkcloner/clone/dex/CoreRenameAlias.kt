@@ -50,10 +50,16 @@ object CoreRenameAlias {
 
     /**
      * Patches [data] (the bytes of one dex file), rewriting every `const-string` (21c) whose
-     * string is a key in [replacements] to its mapped value. Returns the original bytes on any
-     * failure or when [replacements] is empty.
+     * string is a key in [replacements] to its mapped value. When [onlyAccountMethods] is true,
+     * keys that do not look like a package-prefixed id are only rewritten inside methods that
+     * reference Android Account / Sync APIs, preventing web hostnames like `www.instagram.com`
+     * from being corrupted in networking or Reels playback code.
      */
-    fun patchDex(data: ByteArray, replacements: Map<String, String>): ByteArray {
+    fun patchDex(
+        data: ByteArray,
+        replacements: Map<String, String>,
+        onlyAccountMethods: Boolean = false,
+    ): ByteArray {
         if (replacements.isEmpty()) return data
         return try {
             val input = File.createTempFile("dex_in", ".dex")
@@ -61,7 +67,7 @@ object CoreRenameAlias {
             try {
                 input.writeBytes(data)
                 val dexFile = DexFileFactory.loadDexFile(input, Opcodes.getDefault())
-                val rewritten = DexFileRewriter(CoreRenameAliasRewriters(replacements)).rewrite(dexFile)
+                val rewritten = DexFileRewriter(CoreRenameAliasRewriters(replacements, onlyAccountMethods)).rewrite(dexFile)
                 DexPool.writeTo(output.absolutePath, rewritten)
                 output.readBytes().also {
                     if (it.contentEquals(data)) AppLog.debug("$TAG: no matching strings, unchanged")
@@ -78,16 +84,24 @@ object CoreRenameAlias {
     }
 
     /** A [Rewriters] that rewrites only methods; everything else uses the default rewriter module. */
-    private class CoreRenameAliasRewriters(private val replacements: Map<String, String>) : DexRewriter(RewriterModule()) {
-        override fun getMethodRewriter(): MethodRewriter = AliasMethodRewriter(this, replacements)
+    private class CoreRenameAliasRewriters(
+        private val replacements: Map<String, String>,
+        private val onlyAccountMethods: Boolean,
+    ) : DexRewriter(RewriterModule()) {
+        override fun getMethodRewriter(): MethodRewriter = AliasMethodRewriter(this, replacements, onlyAccountMethods)
     }
 
     /** Rewrites matching const-string instructions to their mapped replacements. */
-    private class AliasMethodRewriter(rewriters: Rewriters, private val replacements: Map<String, String>) : MethodRewriter(rewriters) {
+    private class AliasMethodRewriter(
+        rewriters: Rewriters,
+        private val replacements: Map<String, String>,
+        private val onlyAccountMethods: Boolean,
+    ) : MethodRewriter(rewriters) {
         override fun rewrite(method: Method): Method {
             val impl = method.implementation ?: return method
             val instructions = impl.instructions.toList()
             if (instructions.none { matchingReplacement(it) != null }) return method
+            if (onlyAccountMethods && instructions.none { isAccountApiRef(it) }) return method
 
             val patched = instructions.map { ins ->
                 val target = matchingReplacement(ins)
@@ -109,6 +123,12 @@ object CoreRenameAlias {
                 method.hiddenApiRestrictions,
                 newImpl,
             )
+        }
+
+        private fun isAccountApiRef(instruction: Instruction): Boolean {
+            val ref = (instruction as? ReferenceInstruction)?.reference ?: return false
+            val raw = ref.toString()
+            return raw.startsWith("Landroid/accounts/") || raw.startsWith("Landroid/content/ContentResolver;")
         }
 
         private fun matchingReplacement(instruction: Instruction): String? {

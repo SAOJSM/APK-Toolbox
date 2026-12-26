@@ -25,11 +25,17 @@
 - **應用分身 (Cloning)** — 為任何 App 建立獨立分身，支援自訂包名、名稱、圖示標記點、權限移除與 DEX 補丁，並可保留資料無縫更新分身。
 - **強化分身相容性修復**：
   - **通知與 `Mimicry` 保護**：自動改寫推播 Receiver 的 `<category>` 與 `<meta-data>`；在開啟 `Mimicry` 時保護 `Intent.setPackage`、`Intent.setComponent`、`Resources.getIdentifier`、`Icon.createWithResource`，並保留真實 `Context.getOpPackageName()`（避免影音播放／`AppOps`／`AttributionSource` UID 檢查閃退），確保通知、`PendingIntent` 與影音播放穩定留在分身內。
-  - **`AccountManager` 帳號隔離**：自動掃描 `res/xml/` 內的 `<account-authenticator>` 與 `<sync-adapter>`（含 `@string/...` 資源引用解析），同步改寫 `res/xml/`、`resources.arsc` 字串資源與 DEX `const-string` 中的 `accountType`／`contentAuthority`，讓 X (Twitter) 等 App 分身無需額外 DEX 補丁即可穩定保持登入狀態且不與原版衝突。
+  - **`AccountManager` 帳號隔離**：自動掃描 `res/xml/` 內的 `<account-authenticator>` 與 `<sync-adapter>`（含 `@string/...` 資源引用解析），同步改寫 `res/xml/`、`resources.arsc` 字串資源與僅限 `Account` / `ContentResolver` 相關方法的 DEX `const-string`（避免網域型 `accountType` 誤改網路或影音程式碼），讓 X (Twitter) 等 App 分身無需額外 DEX 補丁即可穩定保持登入狀態且不與原版衝突。
   - **不搶佔原版通知連結**：移除分身 Manifest 中的 `BROWSABLE` Deep Link `<intent-filter>`，點擊原版 App 通知時直接開啟原版，不再跳出系統選擇器。
   - **瀏覽器連結相容 (`<queries>`)**：自動加入 `ACTION_VIEW` 與 `CustomTabsService` 的 `<queries>` 宣告，在沒有分身瀏覽器的情況下點擊連結也能正常呼叫系統瀏覽器而不閃退。
 - **SAI 分割安裝與匯出** — 支援安裝 `APKS`、`XAPK`、`APKM`、`ZIP` 等分割封裝檔，並可將已安裝的 App 匯出為 `.apks`。
 - **AntiSplit 合併** — 將多分割 APK 合併為單一標準 APK 檔案。
+
+### 實測推薦 Patch 搭配
+
+- **X (Twitter)**：無需開啟任何 Patches 即可保持登入狀態。
+- **Instagram（含 Reels／影片播放）**：建議開啟 **`Package-name alias`** + **`Signature substitution`**（無需開啟 `Mimicry`）。
+- **一般 App**：建議先以預設全關測試，若有閃退或元件綁定問題再依序開啟 `Signature substitution`、`Package-name alias` 或 `Exit suppression`。
 
 ## 系統需求
 

@@ -25,11 +25,17 @@ Maintained by **[SAOJSM](https://github.com/SAOJSM)** · Package ID: `io.github.
 - **Cloning** — Create independent side-by-side copies of apps with custom package names, app labels, colored icon badges, permission stripping, and optional DEX patches.
 - **Enhanced Clone Compatibility**:
   - **Notification & Mimicry Protection**: Renames push receiver `<category>` / `<meta-data>` entries and protects `Intent.setPackage`, `Intent.setComponent`, `Resources.getIdentifier`, `Icon.createWithResource`, and `Context.getOpPackageName()` (`AppOps` / `AttributionSource` / media playback) under `Mimicry` so notifications, `PendingIntent`s, and video/audio playback stay stable inside the clone.
-  - **AccountManager Isolation**: Automatically detects `<account-authenticator>` and `<sync-adapter>` XMLs (`res/xml/`), resolves `@string/...` resource references, and renames `accountType` / `contentAuthority` across `res/xml/`, `resources.arsc`, and DEX `const-string`s so clones (such as X / Twitter) stay logged in without needing extra DEX patches or conflicting with the original app.
+  - **AccountManager Isolation**: Automatically detects `<account-authenticator>` and `<sync-adapter>` XMLs (`res/xml/`), resolves `@string/...` resource references, and renames `accountType` / `contentAuthority` across `res/xml/`, `resources.arsc`, and `Account` / `ContentResolver`-scoped DEX `const-string`s (preventing domain-style `accountType` values from affecting networking or media playback) so clones (such as X / Twitter) stay logged in without needing extra DEX patches.
   - **No Deep-Link Hijacking**: Strips `BROWSABLE` `<intent-filter>`s from clones so clicking notifications in the original app opens the original app directly instead of popping up a chooser.
   - **Browser Visibility (`<queries>`)**: Declares `ACTION_VIEW` and `CustomTabsService` in `<queries>` so opening external links inside a clone works via the system browser without crashing.
 - **SAI** — Install split APKs (`APKS`, `XAPK`, `APKM`, `ZIP`) and export installed apps as `.apks` archives.
 - **AntiSplit** — Merge split APKs into a single regular APK.
+
+### Tested Patch Combinations
+
+- **X (Twitter)**: Works and stays logged in with all patches OFF.
+- **Instagram (including Reels / video playback)**: Enable **`Package-name alias`** + **`Signature substitution`** (keep `Mimicry` OFF).
+- **General Apps**: Start with all patches OFF; if an app crashes or fails service binding, enable `Signature substitution`, `Package-name alias`, or `Exit suppression` as needed.
 
 ## Requirements
 
